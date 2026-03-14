@@ -181,6 +181,23 @@ async function driveEnsureDir(name, parentId, token) {
   return (await driveFindFolder(name, parentId, token)) || (await driveMkDir(name, parentId, token));
 }
 
+// 检测同名文件，自动加 _v2, _v3 后缀
+async function driveDeduplicateName(fileName, folderId, token) {
+  const files = await driveList(folderId, token);
+  const names = new Set(files.map(f => f.name));
+  if (!names.has(fileName)) return fileName;
+  // 拆分文件名和扩展名: "scan.raw" → ["scan", ".raw"]
+  const dotIdx = fileName.lastIndexOf('.');
+  const base = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+  const ext = dotIdx > 0 ? fileName.slice(dotIdx) : '';
+  for (let v = 2; v <= 999; v++) {
+    const candidate = `${base}_v${v}${ext}`;
+    if (!names.has(candidate)) return candidate;
+  }
+  // fallback: 加时间戳
+  return `${base}_${Date.now()}${ext}`;
+}
+
 async function driveUploadFromR2(r2Object, fileName, sampleRow, charType, rootId, token) {
   const steps = (() => {
     let arr = sampleRow.steps || [];
@@ -191,7 +208,9 @@ async function driveUploadFromR2(r2Object, fileName, sampleRow, charType, rootId
   const sDir = await driveEnsureDir(dirName, rootId, token);
   const cDir = await driveEnsureDir(charType, sDir.id, token);
 
-  const meta = { name: fileName };
+  // 同名文件自动加版本号
+  const finalName = await driveDeduplicateName(fileName, cDir.id, token);
+  const meta = { name: finalName };
   if (cDir.id) meta.parents = [cDir.id];
   const boundary = '----steellab' + Date.now();
   const metaJson = JSON.stringify(meta);
@@ -214,6 +233,52 @@ async function driveUploadFromR2(r2Object, fileName, sampleRow, charType, rootId
   return { driveLink: `https://drive.google.com/file/d/${d.id}/view`, driveFileId: d.id };
 }
 
+// ── Incremental Drive scan: only files modified since last sync ──
+
+async function driveListIncremental(rootId, token, since) {
+  const files = [];
+  let pageToken = '';
+  const sinceStr = since || '1970-01-01T00:00:00';
+  do {
+    const q = encodeURIComponent(`modifiedTime > '${sinceStr}' and trashed=false and mimeType != 'application/vnd.google-apps.folder'`);
+    const url = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,parents)&pageSize=1000${pageToken ? '&pageToken=' + pageToken : ''}`;
+    const r = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+    if (!r.ok) throw new Error(`Drive API ${r.status}: ${await r.text()}`);
+    const d = await r.json();
+    files.push(...(d.files || []));
+    pageToken = d.nextPageToken || '';
+  } while (pageToken);
+
+  // Resolve parent chain: file → charType folder → sample folder (with cache)
+  const folderCache = {};
+  async function getFolderInfo(folderId) {
+    if (folderCache[folderId]) return folderCache[folderId];
+    const r = await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}?fields=name,parents`, { headers: { Authorization: 'Bearer ' + token } });
+    if (!r.ok) return null;
+    const d = await r.json();
+    folderCache[folderId] = { name: d.name, parents: d.parents || [] };
+    return folderCache[folderId];
+  }
+
+  const results = [];
+  for (const f of files) {
+    if (!f.parents?.[0]) continue;
+    try {
+      const charFolder = await getFolderInfo(f.parents[0]);
+      if (!charFolder?.parents?.[0]) continue;
+      const sampleFolder = await getFolderInfo(charFolder.parents[0]);
+      if (!sampleFolder?.parents?.includes(rootId)) continue;
+      results.push({
+        fileId: f.id, fileName: f.name,
+        sampleFolder: sampleFolder.name, charType: charFolder.name,
+        modifiedTime: f.modifiedTime,
+        driveLink: `https://drive.google.com/file/d/${f.id}/view`,
+      });
+    } catch (e) { /* skip unresolvable files */ }
+  }
+  return results;
+}
+
 // ── Main sync logic ──
 
 async function runSync(db, env, triggerType = 'manual') {
@@ -222,6 +287,7 @@ async function runSync(db, env, triggerType = 'manual') {
   const logId = logRes.meta.last_row_id;
   let newFiles = 0, brokenLinks = 0, missingLinks = 0, r2Uploaded = 0;
   const errors = [];
+  const isFullSync = (triggerType === 'manual');
 
   try {
     const token = await getAccessToken(env.GD_SERVICE_KEY);
@@ -245,7 +311,16 @@ async function runSync(db, env, triggerType = 'manual') {
     }
 
     // ── Step 2: Drive → DB (scan for new files) ──
-    const driveFiles = await driveListRecursive(rootId, token);
+    let driveFiles;
+    if (isFullSync) {
+      // 手动触发：全量扫描（含断链检测）
+      driveFiles = await driveListRecursive(rootId, token);
+    } else {
+      // Cron 触发：增量扫描（只查上次同步后的新文件）
+      const lastSync = await db.prepare("SELECT finished_at FROM sync_log WHERE status = 'done' ORDER BY id DESC LIMIT 1").first();
+      const since = lastSync?.finished_at || null;
+      driveFiles = await driveListIncremental(rootId, token, since);
+    }
 
     const samples = (await db.prepare('SELECT * FROM samples').all()).results;
     const characs = (await db.prepare('SELECT * FROM characs').all()).results;
@@ -287,16 +362,18 @@ async function runSync(db, env, triggerType = 'manual') {
       newFiles++;
     }
 
-    // ── Step 3: DB → Drive check (broken / missing) ──
-    for (const c of characs) {
-      if (c.link_status === 'r2_pending') continue;
-      if (c.drive_file_id && !seenDriveIds.has(c.drive_file_id)) {
-        await db.prepare("UPDATE characs SET link_status = 'broken' WHERE id = ?").bind(c.id).run();
-        brokenLinks++;
-      }
-      if (!c.drive_link && !c.drive_file_id && !c.r2_key) {
-        await db.prepare("UPDATE characs SET link_status = 'missing' WHERE id = ?").bind(c.id).run();
-        missingLinks++;
+    // ── Step 3: DB → Drive check (broken / missing) — 仅全量同步时执行 ──
+    if (isFullSync) {
+      for (const c of characs) {
+        if (c.link_status === 'r2_pending') continue;
+        if (c.drive_file_id && !seenDriveIds.has(c.drive_file_id)) {
+          await db.prepare("UPDATE characs SET link_status = 'broken' WHERE id = ?").bind(c.id).run();
+          brokenLinks++;
+        }
+        if (!c.drive_link && !c.drive_file_id && !c.r2_key) {
+          await db.prepare("UPDATE characs SET link_status = 'missing' WHERE id = ?").bind(c.id).run();
+          missingLinks++;
+        }
       }
     }
 

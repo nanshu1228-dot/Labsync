@@ -109,6 +109,20 @@ async function driveMkDir(name, parentId, token) {
 async function driveEnsureDir(name, parentId, token) {
   return (await driveFindFolder(name, parentId, token)) || (await driveMkDir(name, parentId, token));
 }
+// 检测同名文件，自动加 _v2, _v3 后缀
+async function driveDeduplicateName(fileName, folderId, token) {
+  const files = await driveList(folderId, token);
+  const names = new Set(files.map(f => f.name));
+  if (!names.has(fileName)) return fileName;
+  const dotIdx = fileName.lastIndexOf('.');
+  const base = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+  const ext = dotIdx > 0 ? fileName.slice(dotIdx) : '';
+  for (let v = 2; v <= 999; v++) {
+    const candidate = `${base}_v${v}${ext}`;
+    if (!names.has(candidate)) return candidate;
+  }
+  return `${base}_${Date.now()}${ext}`;
+}
 async function driveUploadFromR2(r2Object, fileName, sampleRow, charType, rootId, token) {
   const steps = (() => {
     let arr = sampleRow.steps || [];
@@ -118,7 +132,8 @@ async function driveUploadFromR2(r2Object, fileName, sampleRow, charType, rootId
   const dirName = `${sampleRow.sample_id}_${(sampleRow.composition || '').replace(/[^a-zA-Z0-9]/g, '')}${steps ? '_' + steps : ''}`;
   const sDir = await driveEnsureDir(dirName, rootId, token);
   const cDir = await driveEnsureDir(charType, sDir.id, token);
-  const meta = { name: fileName }; if (cDir.id) meta.parents = [cDir.id];
+  const finalName = await driveDeduplicateName(fileName, cDir.id, token);
+  const meta = { name: finalName }; if (cDir.id) meta.parents = [cDir.id];
   const boundary = '----steellab' + Date.now();
   const body = await r2Object.arrayBuffer();
   const multipart = new Uint8Array(await new Blob([
@@ -152,6 +167,51 @@ async function sendNotification(env, subject, html) {
   } catch (e) { console.error('Email failed:', e); }
 }
 
+// ── Incremental Drive scan ──
+
+async function driveListIncremental(rootId, token, since) {
+  const files = [];
+  let pageToken = '';
+  const sinceStr = since || '1970-01-01T00:00:00';
+  do {
+    const q = encodeURIComponent(`modifiedTime > '${sinceStr}' and trashed=false and mimeType != 'application/vnd.google-apps.folder'`);
+    const url = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,parents)&pageSize=1000${pageToken ? '&pageToken=' + pageToken : ''}`;
+    const r = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+    if (!r.ok) throw new Error(`Drive API ${r.status}: ${await r.text()}`);
+    const d = await r.json();
+    files.push(...(d.files || []));
+    pageToken = d.nextPageToken || '';
+  } while (pageToken);
+
+  const folderCache = {};
+  async function getFolderInfo(folderId) {
+    if (folderCache[folderId]) return folderCache[folderId];
+    const r = await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}?fields=name,parents`, { headers: { Authorization: 'Bearer ' + token } });
+    if (!r.ok) return null;
+    const d = await r.json();
+    folderCache[folderId] = { name: d.name, parents: d.parents || [] };
+    return folderCache[folderId];
+  }
+
+  const results = [];
+  for (const f of files) {
+    if (!f.parents?.[0]) continue;
+    try {
+      const charFolder = await getFolderInfo(f.parents[0]);
+      if (!charFolder?.parents?.[0]) continue;
+      const sampleFolder = await getFolderInfo(charFolder.parents[0]);
+      if (!sampleFolder?.parents?.includes(rootId)) continue;
+      results.push({
+        fileId: f.id, fileName: f.name,
+        sampleFolder: sampleFolder.name, charType: charFolder.name,
+        modifiedTime: f.modifiedTime,
+        driveLink: `https://drive.google.com/file/d/${f.id}/view`,
+      });
+    } catch (e) { /* skip */ }
+  }
+  return results;
+}
+
 // ── Sync ──
 
 async function runSync(db, env) {
@@ -182,8 +242,11 @@ async function runSync(db, env) {
       }
     }
 
-    // Step 2: Drive → DB
-    const driveFiles = await driveListRecursive(rootId, token);
+    // Step 2: Drive → DB（增量：只查上次同步后的新文件）
+    const lastSync = await db.prepare("SELECT finished_at FROM sync_log WHERE status = 'done' ORDER BY id DESC LIMIT 1").first();
+    const since = lastSync?.finished_at || null;
+    const driveFiles = await driveListIncremental(rootId, token, since);
+
     const samples = (await db.prepare('SELECT * FROM samples').all()).results;
     const characs = (await db.prepare('SELECT * FROM characs').all()).results;
     const sampleByName = {}; for (const s of samples) sampleByName[s.sample_id] = s;
@@ -192,9 +255,7 @@ async function runSync(db, env) {
       if (c.drive_file_id) caracByDriveId[c.drive_file_id] = c;
       caracByKey[`${c.sample_id}:${c.type}:${c.file_name}`] = c;
     }
-    const seenDriveIds = new Set();
     for (const df of driveFiles) {
-      seenDriveIds.add(df.fileId);
       const sid = parseSampleId(df.sampleFolder);
       const sample = sampleByName[sid];
       if (!sample) { errors.push(`Unknown: ${df.sampleFolder} → ${sid}`); continue; }
@@ -216,18 +277,7 @@ async function runSync(db, env) {
       newFiles++;
     }
 
-    // Step 3: broken / missing
-    for (const c of characs) {
-      if (c.link_status === 'r2_pending') continue;
-      if (c.drive_file_id && !seenDriveIds.has(c.drive_file_id)) {
-        await db.prepare("UPDATE characs SET link_status = 'broken' WHERE id = ?").bind(c.id).run();
-        brokenLinks++;
-      }
-      if (!c.drive_link && !c.drive_file_id && !c.r2_key) {
-        await db.prepare("UPDATE characs SET link_status = 'missing' WHERE id = ?").bind(c.id).run();
-        missingLinks++;
-      }
-    }
+    // Step 3: 跳过断链检测（Cron增量模式没有全量数据，断链检测由手动同步处理）
 
     await db.prepare("UPDATE sync_log SET finished_at = datetime('now'), status = 'done', new_files = ?, broken_links = ?, missing_links = ?, errors = ? WHERE id = ?")
       .bind(newFiles, brokenLinks, missingLinks, errors.join('\n'), logId).run();
