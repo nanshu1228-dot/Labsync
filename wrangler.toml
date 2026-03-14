@@ -1,0 +1,13 @@
+name = "steellab"
+compatibility_date = "2024-01-01"
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "steellab-db"
+database_id = "YOUR_D1_DATABASE_ID"
+
+# 可选：R2 文件缓冲（不配置则跳过文件上传功能）
+# [[r2_buckets]]
+# binding = "R2"
+# bucket_name = "steellab-files"

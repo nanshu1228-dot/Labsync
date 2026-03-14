@@ -1,0 +1,26 @@
+{
+  "name": "steellab",
+  "version": "6.0.0",
+  "description": "Steel Lab — 实验数据管理平台 (Experiment Data Management for Researchers)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nanshu1228-dot/Labsync"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "setup": "node scripts/setup.js",
+    "deploy": "npm run build && npx wrangler pages deploy dist --project-name=steellab"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.2.1",
+    "vite": "^5.1.0"
+  }
+}

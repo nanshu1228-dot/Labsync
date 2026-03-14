@@ -1,0 +1,16 @@
+name = "steellab-cron"
+main = "worker.js"
+compatibility_date = "2024-01-01"
+
+[triggers]
+crons = ["0 22 * * *", "0 10 * * *"]
+# UTC 22:00 = 北京 06:00, UTC 10:00 = 北京 18:00
+
+[[d1_databases]]
+binding = "DB"
+database_name = "steellab-db"
+database_id = "YOUR_D1_DATABASE_ID"
+
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "steellab-files"
